@@ -1014,6 +1014,10 @@ pub(super) struct ManualSubagentSpec {
     pub(super) model: Option<String>,
     pub(super) session_id: Option<String>,
     pub(super) prompt: String,
+    /// One of: "answer" (default), "compact", "full_transcript", "background".
+    /// "background" returns a task_id immediately and lets the parent turn end;
+    /// completion auto-injects into the host's next turn.
+    pub(super) output_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -555,6 +555,7 @@ pub(super) fn parse_manual_subagent_spec(rest: &str) -> Result<ManualSubagentSpe
     let mut subagent_type = "general".to_string();
     let mut model = None;
     let mut session_id = None;
+    let mut output_mode: Option<String> = None;
     let mut prompt_tokens = Vec::new();
 
     while let Some(token) = iter.next() {
@@ -577,6 +578,22 @@ pub(super) fn parse_manual_subagent_spec(rest: &str) -> Result<ManualSubagentSpe
                     .ok_or_else(|| "Missing value for `--continue`.".to_string())?;
                 session_id = Some(value.to_string());
             }
+            "--output-mode" | "--mode" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "Missing value for `--output-mode`.".to_string())?;
+                match value {
+                    "answer" | "compact" | "full_transcript" | "background" => {
+                        output_mode = Some(value.to_string());
+                    }
+                    other => {
+                        return Err(format!(
+                            "Invalid --output-mode `{}`. Expected one of: answer, compact, full_transcript, background.",
+                            other
+                        ));
+                    }
+                }
+            }
             flag if flag.starts_with("--") => {
                 return Err(format!("Unknown flag `{}`.", flag));
             }
@@ -598,22 +615,27 @@ pub(super) fn parse_manual_subagent_spec(rest: &str) -> Result<ManualSubagentSpe
         model,
         session_id,
         prompt,
+        output_mode,
     })
 }
 
 fn launch_manual_subagent(app: &mut App, spec: ManualSubagentSpec) {
     let description = derive_subagent_description(&spec.prompt);
+    let mut input = serde_json::json!({
+        "description": description,
+        "prompt": spec.prompt,
+        "subagent_type": spec.subagent_type,
+        "model": spec.model,
+        "session_id": spec.session_id,
+        "command": "/subagent",
+    });
+    if let Some(mode) = spec.output_mode.as_deref() {
+        input["output_mode"] = serde_json::Value::String(mode.to_string());
+    }
     let tool_call = crate::message::ToolCall {
         id: id::new_id("call"),
         name: "subagent".to_string(),
-        input: serde_json::json!({
-            "description": description,
-            "prompt": spec.prompt,
-            "subagent_type": spec.subagent_type,
-            "model": spec.model,
-            "session_id": spec.session_id,
-            "command": "/subagent",
-        }),
+        input,
         intent: None,
     };
 
@@ -768,7 +790,7 @@ fn handle_subagent_command(app: &mut App, trimmed: &str) -> bool {
     let rest = trimmed.strip_prefix("/subagent").unwrap_or_default().trim();
     if rest.is_empty() {
         app.push_display_message(DisplayMessage::error(
-            "Usage: `/subagent [--type <kind>] [--model <name>] [--continue <session_id>] <prompt>`"
+            "Usage: `/subagent [--type <kind>] [--model <name>] [--continue <session_id>] [--output-mode <answer|compact|full_transcript|background>] <prompt>`"
                 .to_string(),
         ));
         return true;
@@ -778,7 +800,7 @@ fn handle_subagent_command(app: &mut App, trimmed: &str) -> bool {
         Ok(spec) => launch_manual_subagent(app, spec),
         Err(error) => {
             app.push_display_message(DisplayMessage::error(format!(
-                "{}\nUsage: `/subagent [--type <kind>] [--model <name>] [--continue <session_id>] <prompt>`",
+                "{}\nUsage: `/subagent [--type <kind>] [--model <name>] [--continue <session_id>] [--output-mode <answer|compact|full_transcript|background>] <prompt>`",
                 error
             )));
         }
