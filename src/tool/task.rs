@@ -72,6 +72,11 @@ enum SubagentOutputMode {
     /// Return the final answer plus the persisted raw child session messages as
     /// pretty JSON for debugging/auditing.
     FullTranscript,
+    /// Spawn the subagent on the global BackgroundTaskManager. Returns a task_id
+    /// immediately; the parent's turn ends without waiting. Completion is
+    /// auto-injected into the parent's next turn via the BackgroundTask soft
+    /// interrupt path (Bus -> dispatch_background_task_completion -> Injection D).
+    Background,
 }
 
 #[async_trait]
@@ -112,8 +117,8 @@ impl Tool for SubagentTool {
                 },
                 "output_mode": {
                     "type": "string",
-                    "enum": ["answer", "compact", "full_transcript"],
-                    "description": "Return mode. 'answer' returns the final answer only, 'compact' adds a user-visible transcript, and 'full_transcript' adds raw persisted messages. Defaults to 'answer'."
+                    "enum": ["answer", "compact", "full_transcript", "background"],
+                    "description": "Return mode. 'answer'/'compact'/'full_transcript' block the parent turn until the subagent finishes. 'background' returns a task_id immediately; completion is auto-injected into the parent's next turn as a user message. Defaults to 'answer'."
                 },
                 "command": {
                     "type": "string",
@@ -152,6 +157,16 @@ impl Tool for SubagentTool {
         }
 
         session.save()?;
+
+        // Background variant short-circuits before the foreground listener
+        // and run_once_capture path; the spawned closure owns everything and
+        // the parent's turn ends without blocking. Completion is auto-injected
+        // into the parent's next turn via SoftInterruptSource::BackgroundTask.
+        if params.output_mode == SubagentOutputMode::Background {
+            return self
+                .execute_background(params, ctx, session, resolved_model)
+                .await;
+        }
 
         let mut allowed: HashSet<String> = self.registry.tool_names().await.into_iter().collect();
         for blocked in ["subagent", "task", "todo", "todowrite", "todoread"] {
@@ -291,7 +306,111 @@ impl SubagentOutputMode {
             Self::Answer => "answer",
             Self::Compact => "compact",
             Self::FullTranscript => "full_transcript",
+            Self::Background => "background",
         }
+    }
+}
+
+impl SubagentTool {
+    async fn execute_background(
+        &self,
+        params: SubagentInput,
+        ctx: ToolContext,
+        session: Session,
+        resolved_model: String,
+    ) -> Result<ToolOutput> {
+        let mut allowed: HashSet<String> = self.registry.tool_names().await.into_iter().collect();
+        for blocked in ["subagent", "task", "todo", "todowrite", "todoread"] {
+            allowed.remove(blocked);
+        }
+
+        let provider = self.provider.fork();
+        let registry = self.registry.clone();
+        let prompt = params.prompt.clone();
+        let description = params.description.clone();
+        let subagent_type = params.subagent_type.clone();
+        let resolved_model_for_closure = resolved_model.clone();
+        let session_id_for_meta = session.id.clone();
+
+        let display_name = format!(
+            "{} (@{} subagent · {})",
+            description, subagent_type, resolved_model
+        );
+
+        logging::info(&format!(
+            "Subagent starting (background): {} (type: {}, model: {})",
+            description, subagent_type, resolved_model
+        ));
+
+        let info = crate::background::global()
+            .spawn_with_notify(
+                "subagent",
+                Some(display_name.clone()),
+                &ctx.session_id,
+                true, // notify
+                true, // wake — auto-inject completion into parent's next turn
+                move |output_path| async move {
+                    let mut agent = Agent::new_with_session(
+                        provider,
+                        registry,
+                        session,
+                        Some(allowed),
+                    );
+                    let start = std::time::Instant::now();
+                    let result = agent.run_once_capture(&prompt).await;
+                    let elapsed = start.elapsed().as_secs_f64();
+                    let sub_session_id = agent.session_id().to_string();
+
+                    let payload = match &result {
+                        Ok(final_text) => format!(
+                            "{}\n\n<subagent_metadata>\nsession_id: {}\nmodel: {}\nduration_secs: {:.1}\n</subagent_metadata>\n",
+                            final_text, sub_session_id, resolved_model_for_closure, elapsed
+                        ),
+                        Err(err) => format!(
+                            "Subagent failed: {}\n\n<subagent_metadata>\nsession_id: {}\nmodel: {}\nduration_secs: {:.1}\n</subagent_metadata>\n",
+                            err, sub_session_id, resolved_model_for_closure, elapsed
+                        ),
+                    };
+                    let _ = tokio::fs::write(&output_path, payload).await;
+
+                    match result {
+                        Ok(_) => Ok(crate::background::TaskResult::completed(Some(0))),
+                        Err(e) => Ok(crate::background::TaskResult::failed(
+                            Some(1),
+                            e.to_string(),
+                        )),
+                    }
+                },
+            )
+            .await;
+
+        let output = format!(
+            "Subagent started in background.\n\n\
+             Task ID: {}\n\
+             Name: {}\n\
+             Output file: {}\n\
+             Status file: {}\n\n\
+             The host will be woken automatically when the subagent completes; \
+             the final answer is auto-injected into the next turn. \
+             To poll early: use `bg` with action=\"status\" and task_id=\"{}\".",
+            info.task_id,
+            display_name,
+            info.output_file.display(),
+            info.status_file.display(),
+            info.task_id,
+        );
+
+        Ok(ToolOutput::new(output)
+            .with_title(display_name)
+            .with_metadata(json!({
+                "background": true,
+                "task_id": info.task_id,
+                "subagent_session_id": session_id_for_meta,
+                "model": resolved_model,
+                "output_mode": "background",
+                "output_file": info.output_file.to_string_lossy(),
+                "status_file": info.status_file.to_string_lossy(),
+            })))
     }
 }
 
@@ -318,6 +437,9 @@ fn format_subagent_output(
             output.push_str(full_transcript.unwrap_or("[]"));
             output.push_str("\n```\n");
         }
+        // execute() short-circuits Background mode to execute_background()
+        // before this function is called. Arm exists only for exhaustiveness.
+        SubagentOutputMode::Background => {}
     }
 
     output.push('\n');

@@ -187,7 +187,24 @@ pub fn format_background_task_notification_markdown(task: &BackgroundTaskComplet
         ));
     }
 
-    if let Some(preview) = normalize_background_task_preview(&task.output_preview) {
+    // Subagent background completions need the FULL final answer inlined
+    // (not the 500-char preview) — the host LLM must see the complete result
+    // to integrate it on its next turn. Falls back to preview if the file
+    // is missing, empty, or exceeds the cap.
+    let full_subagent_output = if task.tool_name == "subagent" {
+        std::fs::read_to_string(&task.output_file)
+            .ok()
+            .filter(|s| !s.is_empty() && s.len() <= 256_000)
+    } else {
+        None
+    };
+
+    if let Some(full) = full_subagent_output {
+        message.push_str(&format!(
+            "\n\n```text\n{}\n```",
+            sanitize_fenced_block(full.trim_end())
+        ));
+    } else if let Some(preview) = normalize_background_task_preview(&task.output_preview) {
         message.push_str(&format!("\n\n```text\n{}\n```", preview));
     } else {
         message.push_str("\n\n_No output captured._");
